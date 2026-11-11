@@ -4,6 +4,8 @@ Usage:
     python -m zepp_export pull --from 2026-02-01 --to 2026-02-07
     python -m zepp_export pull --type heart-rate --from 2026-02-06
     python -m zepp_export export --format csv --from 2026-02-01 --output data.csv
+    python -m zepp_export pull --type workouts --from 2026-01-01 --to 2026-02-07
+    python -m zepp_export export --format tcx --from 2026-01-01 --to 2026-02-07
     python -m zepp_export serve --port 8080
     python -m zepp_export login
     python -m zepp_export status
@@ -23,13 +25,14 @@ from dotenv import load_dotenv
 from . import __version__
 from .client import ZeppClient
 from .exceptions import ZeppAuthError, ZeppAPIError
-from .export import export_csv, export_apple_health
+from .export import export_csv, export_apple_health, export_tcx
 
 
 CONFIG_DIR = Path.home() / ".zepp-export"
 CONFIG_FILE = CONFIG_DIR / "config"
 
-DATA_TYPES = ["heart-rate", "sleep", "steps", "stress", "training-load", "sport-load", "all"]
+DATA_TYPES = ["heart-rate", "sleep", "steps", "stress", "training-load", "sport-load",
+              "workouts", "all"]
 
 
 def resolve_credentials():
@@ -105,6 +108,14 @@ def iter_dates(from_date, to_date):
     while d <= end:
         yield d.strftime("%Y-%m-%d")
         d += timedelta(days=1)
+
+
+def _workout_line(w):
+    """One-line human summary of a workout."""
+    dist = f"{w['distance_meters'] / 1000:.2f}km" if w.get("distance_meters") else "-"
+    mins = (w.get("duration_seconds") or 0) // 60
+    hr = f"avg HR {int(w['avg_heart_rate'])}" if w.get("avg_heart_rate") else ""
+    return f"{w['start'][:16].replace('T', ' ')}  {w['type']:<16} {dist:>8} {mins:>4}min  {hr}"
 
 
 # ------------------------------------------------------------------
@@ -216,6 +227,18 @@ def cmd_pull(args):
                       f"optimal={s.get('optimal_min')}-{s.get('optimal_max')}")
             if not sport:
                 print("  No sport load data")
+
+        if data_type in ("workouts", "all"):
+            print("\n[Workouts]")
+            workouts = client.get_workouts(from_date, to_date)
+            for w in workouts:
+                w["detail"] = client.get_workout_detail(w["id"], w["source"])
+                print(f"  {_workout_line(w)} "
+                      f"({len(w['detail']['heart_rate'])} HR samples)")
+                time.sleep(0.1)
+            all_data["workouts"] = workouts
+            if not workouts:
+                print("  No workouts")
 
     except ZeppAuthError as e:
         print(f"\nAuth error: {e}")
@@ -397,6 +420,19 @@ def cmd_export(args):
             print("To import into Apple Health, use a third-party iOS app like")
             print("'Health CSV Importer' or 'Health Auto Export'.")
 
+        elif fmt == "tcx":
+            out_dir = output or f"zepp_workouts_{from_date}_to_{to_date}"
+            os.makedirs(out_dir, exist_ok=True)
+            workouts = client.get_workouts(from_date, to_date)
+            for w in workouts:
+                detail = client.get_workout_detail(w["id"], w["source"])
+                stamp = datetime.fromtimestamp(w["start_timestamp"]).strftime("%Y-%m-%d_%H%M")
+                path = os.path.join(out_dir, f"{stamp}_{w['type']}.tcx")
+                n = export_tcx(w, detail, path)
+                print(f"  {_workout_line(w)} -> {path} ({n} points)")
+                time.sleep(0.1)
+            print(f"\nExported {len(workouts)} workouts to {out_dir}/")
+
         elif fmt == "json":
             if not output:
                 output = f"zepp_{data_type}_{from_date}_to_{to_date}.json"
@@ -406,7 +442,7 @@ def cmd_export(args):
 
         else:
             print(f"Unknown format: {fmt}")
-            print("Supported formats: json, csv, apple-health")
+            print("Supported formats: json, csv, apple-health, tcx")
             sys.exit(1)
 
     except ZeppAuthError as e:
@@ -589,9 +625,10 @@ def build_parser():
     export_parser.add_argument("--to", help="End date (YYYY-MM-DD, default: same as --from)")
     export_parser.add_argument("--type", choices=DATA_TYPES, default="all",
                               help="Data type to export (default: all)")
-    export_parser.add_argument("--format", "-f", choices=["json", "csv", "apple-health"],
+    export_parser.add_argument("--format", "-f", choices=["json", "csv", "apple-health", "tcx"],
                               default="json", help="Output format (default: json)")
-    export_parser.add_argument("--output", "-o", help="Output file path")
+    export_parser.add_argument("--output", "-o",
+                              help="Output file path (directory for tcx)")
 
     # serve
     serve_parser = subparsers.add_parser("serve", help="Start local API server and dashboard")

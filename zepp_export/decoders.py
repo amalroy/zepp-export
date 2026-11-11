@@ -120,3 +120,86 @@ def decode_stress_data(data_string: str) -> list:
         return json.loads(data_string)
     except (json.JSONDecodeError, TypeError) as e:
         raise ZeppDecodeError(f"Failed to decode stress data: {e}") from e
+
+
+# ----------------------------------------------------------------------
+# Workout (sport) detail streams
+# ----------------------------------------------------------------------
+#
+# /v1/sport/run/detail.json returns each sensor stream as a ";"-separated
+# string of "time_delta,value" pairs. ``time_delta`` is seconds since the
+# previous sample (an empty string means 1). Heart rate values are also
+# deltas; speed, distance and altitude values are absolute.
+
+
+def _parse_pairs(raw: str, cumulative_value: bool, scale: float = 1.0) -> list:
+    """Parse a "dt,value;dt,value" stream into [(offset_seconds, value)]."""
+    if not raw or not isinstance(raw, str):
+        return []
+    out = []
+    t = 0
+    v = 0.0
+    for part in raw.split(";"):
+        if not part or "," not in part:
+            continue
+        dt_s, _, val_s = part.partition(",")
+        try:
+            t += int(dt_s) if dt_s else 1
+            val = float(val_s.split(",")[0]) if val_s else 0.0
+        except ValueError:
+            continue
+        v = v + val if cumulative_value else val
+        out.append((t, v / scale))
+    return out
+
+
+def _parse_gps(lat_lon: str, times: str) -> list:
+    """Decode delta-encoded GPS points (1e-8 degrees) with their time offsets."""
+    if not lat_lon:
+        return []
+    deltas = [int(x) if x else 1 for x in times.split(";")] if times else []
+    out = []
+    lat = lon = 0
+    t = 0
+    for i, part in enumerate(lat_lon.split(";")):
+        try:
+            dlat, dlon = part.split(",")
+            lat += int(dlat)
+            lon += int(dlon)
+        except ValueError:
+            continue
+        t += deltas[i] if i < len(deltas) else 1
+        out.append({"offset": t, "lat": lat / 1e8, "lon": lon / 1e8})
+    return out
+
+
+def decode_workout_detail(detail: dict) -> dict:
+    """Decode the sensor streams from a workout detail response.
+
+    Args:
+        detail: The ``data`` object from ``/v1/sport/run/detail.json``.
+
+    Returns:
+        Dict with ``heart_rate``, ``speed``, ``distance``, ``altitude`` and
+        ``gps`` lists. Each item has an ``offset`` (seconds since workout
+        start) plus its value (``bpm``, ``mps``, ``meters``, ``meters``, or
+        ``lat``/``lon``). GPS is empty when the account forbids GPS upload.
+    """
+    hr = [{"offset": t, "bpm": int(v)}
+          for t, v in _parse_pairs(detail.get("heart_rate"), cumulative_value=True)
+          if v > 0]
+    speed = [{"offset": t, "mps": v}
+             for t, v in _parse_pairs(detail.get("speed"), cumulative_value=False)]
+    distance = [{"offset": t, "meters": v}
+                for t, v in _parse_pairs(detail.get("currentDistance"),
+                                         cumulative_value=False, scale=100)]
+    altitude = [{"offset": t, "meters": v}
+                for t, v in _parse_pairs(detail.get("time_delta_altitude"),
+                                         cumulative_value=False, scale=100)]
+    return {
+        "heart_rate": hr,
+        "speed": speed,
+        "distance": distance,
+        "altitude": altitude,
+        "gps": _parse_gps(detail.get("longitude_latitude"), detail.get("time")),
+    }

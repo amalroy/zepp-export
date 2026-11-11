@@ -15,6 +15,7 @@ Open-source Python library and tools for accessing your Amazfit/Zepp health data
 | TRIMP | Training Impulse (daily) | Events API v2 |
 | Sport Load | Daily + weekly with optimal ranges | Sport Statistics API |
 | VO2 Max | Per qualifying workout | Sport Statistics API |
+| Workouts | Per workout: summary + per-second HR, speed, distance, altitude (GPS if allowed) | Sport History API |
 
 **Confirmed working** with Amazfit Helio Strap. Likely compatible with Mi Band, Amazfit GTS/GTR, T-Rex, and other Zepp-connected devices.
 
@@ -58,6 +59,12 @@ python -m zepp_export pull --type heart-rate --from 2026-02-06
 
 # Export to CSV
 python -m zepp_export export --format csv --from 2026-02-01 --to 2026-02-07
+
+# Pull workouts (runs, walks, rides...) with per-second streams
+python -m zepp_export pull --type workouts --from 2026-01-01 --to 2026-02-07
+
+# Export workouts as TCX files (importable into Strava, Garmin Connect, ...)
+python -m zepp_export export --format tcx --from 2026-01-01 --to 2026-02-07
 
 # Export to Apple Health XML
 python -m zepp_export export --format apple-health --from 2026-02-01 --to 2026-02-07

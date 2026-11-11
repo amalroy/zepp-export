@@ -3,11 +3,12 @@
 Handles converting health data to standard file formats:
 - CSV: Simple tabular format for spreadsheets
 - Apple Health XML: Compatible with Apple Health import tools
+- TCX: Workouts, importable into Strava, Garmin Connect, etc.
 """
 
 import csv
 from datetime import datetime, timedelta, timezone
-from xml.etree.ElementTree import Element, SubElement, ElementTree
+from xml.etree.ElementTree import Element, SubElement, ElementTree, tostring
 from xml.dom import minidom
 
 
@@ -193,3 +194,83 @@ def _element_to_bytes(element: Element) -> bytes:
     tree = ElementTree(element)
     tree.write(buf, encoding="UTF-8", xml_declaration=False)
     return buf.getvalue()
+
+
+# ----------------------------------------------------------------------
+# TCX (Training Center XML) -- importable by Strava, Garmin Connect, etc.
+# ----------------------------------------------------------------------
+
+TCX_SPORT = {
+    "outdoor_running": "Running",
+    "treadmill": "Running",
+    "outdoor_cycling": "Biking",
+}
+
+
+def _tcx_time(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def export_tcx(workout: dict, detail: dict, filepath: str) -> int:
+    """Write one workout to a TCX file.
+
+    Args:
+        workout: Summary from :meth:`ZeppClient.get_workouts`.
+        detail: Streams from :meth:`ZeppClient.get_workout_detail`.
+        filepath: Output ``.tcx`` path.
+
+    Returns:
+        Number of trackpoints written.
+    """
+    start = workout["start_timestamp"]
+    ns = "http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2"
+
+    root = Element("TrainingCenterDatabase", xmlns=ns)
+    activities = SubElement(root, "Activities")
+    act = SubElement(activities, "Activity", Sport=TCX_SPORT.get(workout.get("type"), "Other"))
+    SubElement(act, "Id").text = _tcx_time(start)
+
+    lap = SubElement(act, "Lap", StartTime=_tcx_time(start))
+    SubElement(lap, "TotalTimeSeconds").text = str(workout.get("duration_seconds") or 0)
+    SubElement(lap, "DistanceMeters").text = str(workout.get("distance_meters") or 0)
+    if workout.get("max_heart_rate"):
+        SubElement(SubElement(lap, "MaximumHeartRateBpm"), "Value").text = str(workout["max_heart_rate"])
+    SubElement(lap, "Calories").text = str(int(workout.get("calories") or 0))
+    if workout.get("avg_heart_rate"):
+        SubElement(SubElement(lap, "AverageHeartRateBpm"), "Value").text = str(int(workout["avg_heart_rate"]))
+    SubElement(lap, "Intensity").text = "Active"
+    SubElement(lap, "TriggerMethod").text = "Manual"
+    track = SubElement(lap, "Track")
+
+    # Merge streams by second offset.
+    points = {}
+    for key, field in (("heart_rate", "bpm"), ("distance", "meters"),
+                       ("altitude", "meters"), ("gps", None)):
+        for s in detail.get(key, []):
+            p = points.setdefault(s["offset"], {})
+            if key == "gps":
+                p["lat"], p["lon"] = s["lat"], s["lon"]
+            else:
+                p[key] = s[field]
+
+    for offset in sorted(points):
+        p = points[offset]
+        tp = SubElement(track, "Trackpoint")
+        SubElement(tp, "Time").text = _tcx_time(start + offset)
+        if "lat" in p:
+            pos = SubElement(tp, "Position")
+            SubElement(pos, "LatitudeDegrees").text = f"{p['lat']:.7f}"
+            SubElement(pos, "LongitudeDegrees").text = f"{p['lon']:.7f}"
+        if "altitude" in p:
+            SubElement(tp, "AltitudeMeters").text = f"{p['altitude']:.2f}"
+        if "distance" in p:
+            SubElement(tp, "DistanceMeters").text = f"{p['distance']:.1f}"
+        if "heart_rate" in p:
+            SubElement(SubElement(tp, "HeartRateBpm"), "Value").text = str(p["heart_rate"])
+
+    xml = minidom.parseString(
+        tostring(root, encoding="unicode")
+    ).toprettyxml(indent="  ")
+    with open(filepath, "w", encoding="utf-8") as f:
+        f.write(xml)
+    return len(points)

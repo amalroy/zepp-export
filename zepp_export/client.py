@@ -17,11 +17,38 @@ import base64
 import requests
 from datetime import datetime, timedelta
 
-from .decoders import decode_summary, decode_heart_rate, decode_heart_rate_raw, decode_stress_data
+from .decoders import (
+    decode_summary, decode_heart_rate, decode_heart_rate_raw, decode_stress_data,
+    decode_workout_detail,
+)
 from .exceptions import ZeppAuthError, ZeppAPIError, ZeppDecodeError
 
 SLEEP_STAGES = {4: "light", 5: "deep", 7: "awake", 8: "rem"}
 ACTIVITY_MODES = {1: "slow_walking", 3: "fast_walking", 7: "running", 76: "light_activity"}
+
+# Workout ``type`` codes from /v1/sport/run/history.json. Unknown codes are
+# reported as ``sport_<code>``.
+WORKOUT_TYPES = {
+    1: "outdoor_running",
+    6: "walking",
+    8: "treadmill",
+    9: "outdoor_cycling",
+    16: "free_training",
+    18: "soccer",
+}
+
+
+def _clean(value, cast=float):
+    """Convert an API value, mapping Zepp's sentinel values (-1 etc.) to None."""
+    if value in (None, ""):
+        return None
+    try:
+        v = cast(value)
+    except (TypeError, ValueError):
+        return None
+    if v < 0:
+        return None
+    return v
 
 
 class ZeppClient:
@@ -598,3 +625,108 @@ class ZeppClient:
             },
         )
         return data.get("items", [])
+
+    # ------------------------------------------------------------------
+    # Workouts (runs, walks, rides, ...)
+    # ------------------------------------------------------------------
+
+    def _fetch_workout_history(self) -> list:
+        """Fetch every raw workout summary, following pagination."""
+        summaries = []
+        params = {"userid": self.user_id}
+        for _ in range(1000):  # safety bound
+            data = self._request("GET", "/v1/sport/run/history.json", params=params)
+            if data.get("code") != 1:
+                raise ZeppAPIError(
+                    f"API error: {data.get('message', 'unknown')}", status_code=200,
+                )
+            page = data.get("data") or {}
+            items = page.get("summary") or []
+            summaries.extend(items)
+            nxt = page.get("next", -1)
+            if not items or nxt in (-1, None, "", str(params.get("trackid"))):
+                break
+            params["trackid"] = nxt
+        return summaries
+
+    @staticmethod
+    def _normalize_workout(w: dict) -> dict:
+        start_ts = int(w["trackid"])
+        end_ts = _clean(w.get("end_time"), int)
+        type_code = w.get("type")
+        distance = _clean(w.get("dis"))
+        duration = _clean(w.get("run_time"), int)
+        avg_pace = _clean(w.get("avg_pace"))  # seconds per meter
+        return {
+            "id": str(w["trackid"]),
+            "source": w.get("source"),
+            "type_code": type_code,
+            "type": WORKOUT_TYPES.get(type_code, f"sport_{type_code}"),
+            "start": datetime.fromtimestamp(start_ts).isoformat(),
+            "end": datetime.fromtimestamp(end_ts).isoformat() if end_ts else None,
+            "start_timestamp": start_ts,
+            "duration_seconds": duration,
+            "total_time_seconds": (_clean(w.get("totalTimeWithMillis"), int) or 0) / 1000 or None,
+            "distance_meters": distance or None,
+            "calories": _clean(w.get("calorie")),
+            "avg_heart_rate": _clean(w.get("avg_heart_rate")) or None,
+            "max_heart_rate": _clean(w.get("max_heart_rate"), int) or None,
+            "min_heart_rate": _clean(w.get("min_heart_rate"), int) or None,
+            "avg_pace_sec_per_km": round(avg_pace * 1000, 1) if avg_pace and distance else None,
+            "steps": _clean(w.get("total_step"), int) or None,
+            "avg_cadence": _clean(w.get("avg_cadence")),
+            "altitude_ascend": _clean(w.get("altitude_ascend")),
+            "altitude_descend": _clean(w.get("altitude_descend")),
+            "training_effect": (_clean(w.get("te")) or 0) / 10 or None,
+            "anaerobic_training_effect": (_clean(w.get("anaerobic_te")) or 0) / 10 or None,
+            "exercise_load": _clean(w.get("exercise_load"), int),
+            "vo2_max": _clean(w.get("VO2_max"), int) or None,
+            "city": w.get("city") or None,
+            "device": w.get("bind_device") or None,
+        }
+
+    def get_workouts(self, from_date: str = None, to_date: str = None) -> list:
+        """List workouts (runs, walks, rides, free training, ...).
+
+        Args:
+            from_date: Optional start date ``YYYY-MM-DD`` (inclusive).
+            to_date: Optional end date ``YYYY-MM-DD`` (inclusive).
+
+        Returns:
+            List of workout summaries, newest first. Each has ``id``,
+            ``source``, ``type``, ``start``, ``duration_seconds``,
+            ``distance_meters``, ``calories``, heart-rate stats, pace,
+            training effect, etc. Pass ``id`` and ``source`` to
+            :meth:`get_workout_detail` for per-second streams.
+        """
+        lo = self._date_to_ms(from_date) // 1000 if from_date else None
+        hi = self._end_of_day_ms(to_date) // 1000 if to_date else None
+        workouts = []
+        for raw in self._fetch_workout_history():
+            ts = int(raw["trackid"])
+            if (lo is not None and ts < lo) or (hi is not None and ts > hi):
+                continue
+            workouts.append(self._normalize_workout(raw))
+        workouts.sort(key=lambda w: w["start_timestamp"], reverse=True)
+        return workouts
+
+    def get_workout_detail(self, workout_id: str, source: str) -> dict:
+        """Get per-second sensor streams for one workout.
+
+        Args:
+            workout_id: Workout ``id`` (trackid) from :meth:`get_workouts`.
+            source: Workout ``source`` from :meth:`get_workouts`.
+
+        Returns:
+            Dict with ``heart_rate``, ``speed``, ``distance``, ``altitude``
+            and ``gps`` lists (see :func:`decode_workout_detail`).
+        """
+        data = self._request("GET", "/v1/sport/run/detail.json", params={
+            "trackid": workout_id,
+            "source": source,
+        })
+        if data.get("code") != 1:
+            raise ZeppAPIError(
+                f"API error: {data.get('message', 'unknown')}", status_code=200,
+            )
+        return decode_workout_detail(data.get("data") or {})
