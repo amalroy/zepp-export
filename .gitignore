@@ -28,6 +28,8 @@ Thumbs.db
 # Data files (user-specific)
 *.json
 !examples/*.json
+zepp_workouts_*/
+*.tcx
 
 # zepp-export local data
 ~/.zepp-export/
